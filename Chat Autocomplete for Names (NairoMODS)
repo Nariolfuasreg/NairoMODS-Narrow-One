@@ -1,0 +1,321 @@
+// ==UserScript==
+// @name         Chat Autocomplete (NairoMODS)
+// @namespace    nairomods
+// @version      1.0.0
+// @description  Minecraft-style TAB autocomplete for player names in the Narrow.one chat.
+// @author       NairoMODS
+// @match        https://narrow.one/*
+// @run-at       document-idle
+// @grant        none
+// @noframes
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const PREFIX = 'nairomods-chat-autocomplete-';
+  const GLOBAL_KEY = '__nairomodsChatAutocomplete';
+
+  // Duplicate-initialization protection.
+  if (window[GLOBAL_KEY]) return;
+
+  // Selectors taken from Narrow.one's real DOM (as used by other public mods).
+  const SEL = {
+    chatInput: '.chat-input',
+    dialog: '.dialog',
+    weaponDialogClass: 'weapon-selection-dialog',
+    team: '.playersListTeam',
+    row: '.playersListItem',
+    name: '.player-list-username',
+    label: '.players-list-label',
+    gameOver: '.gameoverStatsContainer'
+  };
+
+  const cleanups = [];
+  const listen = (target, type, fn, opts) => {
+    target.addEventListener(type, fn, opts);
+    cleanups.push(() => target.removeEventListener(type, fn, opts));
+  };
+
+  let names = [];          // current-match names, own name excluded
+  let selfName = '';       // local player's name (row labelled "You")
+  let lastRoot = null;     // last scoreboard element seen (survives removal)
+  let trackedRoot = null;  // scoreboard element currently in the DOM
+  let rootObs = null;
+  let wasGameOver = false;
+
+  function findBoardRoot() {
+    let found = null;
+    document.querySelectorAll(SEL.dialog).forEach((d) => {
+      if (d.classList.contains(SEL.weaponDialogClass)) return;
+      if (d.querySelector(SEL.team)) found = d;
+    });
+    return found;
+  }
+
+  function readBoard(root) {
+    const all = [];
+    let me = '';
+    root.querySelectorAll(SEL.row).forEach((row) => {
+      const el = row.querySelector(SEL.name);
+      if (!el) return;
+      const n = el.textContent.trim();
+      if (!n) return;
+      const isMe = Array.from(row.querySelectorAll(SEL.label)).some((l) => /\byou\b/i.test(l.textContent));
+      if (isMe) me = n;
+      all.push(n);
+    });
+    return { all, me };
+  }
+
+  function watchRoot(root) {
+    if (rootObs) { rootObs.disconnect(); rootObs = null; }
+    if (!root) return;
+    rootObs = new MutationObserver(scheduleSync);
+    rootObs.observe(root, { childList: true, subtree: true, characterData: true });
+  }
+
+  function refreshRoster() {
+    const root = findBoardRoot();
+    if (root !== trackedRoot) {
+      trackedRoot = root;
+      watchRoot(root);
+    }
+    if (!root) return; // keep last snapshot; it is only reset on match change
+    if (root !== lastRoot) {
+      if (lastRoot) names = []; // a different scoreboard element = new match
+      lastRoot = root;
+    }
+    const { all, me } = readBoard(root);
+    if (me) selfName = me;
+    if (!all.length) return; // board mid-rebuild: keep what we have
+    const seen = new Set();
+    const out = [];
+    const selfKey = selfName.toLowerCase();
+    for (const n of all) {
+      const k = n.toLowerCase();
+      if (seen.has(k) || k === selfKey) continue;
+      seen.add(k);
+      out.push(n);
+    }
+    names = out;
+  }
+
+  let syncTimer = null;
+  function scheduleSync() {
+    if (syncTimer) return;
+    syncTimer = setTimeout(() => {
+      syncTimer = null;
+      const go = !!document.querySelector(SEL.gameOver);
+      if (wasGameOver && !go) { names = []; cycle = null; } // post-game screen gone: next match
+      wasGameOver = go;
+      refreshRoster();
+    }, 150);
+  }
+
+  let cycle = null;       // { start, after, list, idx, value, caret }
+  let selfInput = false;  // true while we dispatch our own input event
+
+  const isChatInput = (el) =>
+    el instanceof HTMLElement &&
+    (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') &&
+    el.matches(SEL.chatInput);
+
+  function parseWord(el) {
+    const s = el.selectionStart;
+    if (s == null || s !== el.selectionEnd) return null;
+    const v = el.value;
+    const m = /(@?)([^\s@]*)$/.exec(v.slice(0, s));
+    if (!m) return null;
+    const word = m[2];
+    if (!word && !m[1]) return null; // need at least one character or a bare "@"
+    return { start: s - word.length, word, after: v.slice(s) };
+  }
+
+  function candidates(word) {
+    const p = word.toLowerCase();
+    return names
+      .filter((n) => n.toLowerCase().startsWith(p))
+      .sort((a, b) => {
+        const x = a.toLowerCase(), y = b.toLowerCase();
+        return x < y ? -1 : x > y ? 1 : 0;
+      });
+  }
+
+  const needsSpace = (after) => after === '' || !/^[\s.,!?;:)\]}'"]/.test(after);
+
+  function writeValue(el, value, caret) {
+    selfInput = true;
+    try {
+      el.value = value;
+      el.setSelectionRange(caret, caret);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    } finally {
+      selfInput = false;
+    }
+  }
+
+  const cycleValid = (el) =>
+    !!cycle && el.value === cycle.value &&
+    el.selectionStart === cycle.caret && el.selectionEnd === cycle.caret;
+
+  function step(el, dir) {
+    const c = cycle;
+    c.idx = (c.idx + dir + c.list.length) % c.list.length;
+    const name = c.list[c.idx];
+    const value = el.value.slice(0, c.start) + name + c.after;
+    c.caret = c.start + name.length;
+    c.value = value;
+    writeValue(el, value, c.caret);
+    updateHint(el);
+    return true;
+  }
+
+  function tabComplete(el) {
+    if (cycleValid(el)) return step(el, 1);
+    cycle = null;
+
+    const ctx = parseWord(el);
+    if (!ctx) return false;
+
+    const max = el.maxLength;
+    const list = candidates(ctx.word).filter(
+      (n) => !(max > 0) || ctx.start + n.length + ctx.after.length <= max
+    );
+    if (!list.length) {
+      if (!names.length) flashHint(el, 'No player names yet - hold TAB (scoreboard) once');
+      return false;
+    }
+
+    if (list.length === 1) {
+      const name = list[0];
+      let space = needsSpace(ctx.after) ? ' ' : '';
+      if (space && max > 0 && ctx.start + name.length + 1 + ctx.after.length > max) space = '';
+      const value = el.value.slice(0, ctx.start) + name + space + ctx.after;
+      writeValue(el, value, ctx.start + name.length + space.length);
+      hideHint();
+      return true;
+    }
+
+    cycle = { start: ctx.start, after: ctx.after, list, idx: -1, value: null, caret: null };
+    return step(el, 1);
+  }
+
+  const style = document.createElement('style');
+  style.id = PREFIX + 'style';
+  style.textContent =
+    '.' + PREFIX + 'hint{position:fixed;z-index:2147483000;display:none;pointer-events:none;' +
+    'padding:1px 6px;font:11px/1.5 system-ui,sans-serif;color:#fff;background:rgba(0,0,0,.6);' +
+    'border-radius:3px;white-space:nowrap;max-width:60vw;overflow:hidden;text-overflow:ellipsis}' +
+    '.' + PREFIX + 'hint.' + PREFIX + 'visible{display:block}';
+  document.head.appendChild(style);
+
+  const hint = document.createElement('div');
+  hint.className = PREFIX + 'hint';
+  document.body.appendChild(hint);
+
+  let flashTimer = null;
+  function showHint(el, text) {
+    hint.textContent = text;
+    hint.classList.add(PREFIX + 'visible');
+    const r = el.getBoundingClientRect();
+    const h = hint.offsetHeight;
+    hint.style.left = Math.max(0, r.left) + 'px';
+    hint.style.top = (r.top - h - 4 >= 0 ? r.top - h - 4 : r.bottom + 4) + 'px';
+  }
+  function hideHint() {
+    clearTimeout(flashTimer);
+    flashTimer = null;
+    hint.classList.remove(PREFIX + 'visible');
+  }
+  function flashHint(el, text) {
+    showHint(el, text);
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(hideHint, 2500);
+  }
+
+  function updateHint(el) {
+    if (!isChatInput(el) || document.activeElement !== el) { hideHint(); return; }
+    clearTimeout(flashTimer);
+    if (cycleValid(el)) {
+      showHint(el, cycle.list[cycle.idx] + ' (' + (cycle.idx + 1) + '/' + cycle.list.length + ')');
+      return;
+    }
+    const ctx = parseWord(el);
+    const list = ctx ? candidates(ctx.word) : [];
+    if (!list.length) { hideHint(); return; }
+    showHint(el, 'TAB: ' + list[0] + (list.length > 1 ? ' (+' + (list.length - 1) + ')' : ''));
+  }
+
+
+  listen(window, 'keydown', (e) => {
+    if (!e.isTrusted || !isChatInput(e.target)) return;
+
+    if (e.key === 'Enter' || e.key === 'Escape') {
+      cycle = null;
+      hideHint();
+      return; // never touched: the game handles it
+    }
+    if (e.key !== 'Tab') return;
+    if (e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+
+    const el = e.target;
+    if (el.selectionStart !== el.selectionEnd) return;
+
+    refreshRoster();
+
+    let handled = false;
+    if (e.shiftKey) {
+      if (cycleValid(el)) handled = step(el, -1); // Shift+TAB only reverses an active cycle
+    } else {
+      handled = tabComplete(el);
+    }
+
+    if (handled) {
+      e.preventDefault();
+      e.stopImmediatePropagation(); // keep the game from also reacting to this TAB
+    }
+  }, true);
+
+  listen(window, 'input', (e) => {
+    if (selfInput || !isChatInput(e.target)) return;
+    cycle = null;
+    updateHint(e.target);
+  }, true);
+
+  listen(window, 'keyup', (e) => {
+    if (isChatInput(e.target)) updateHint(e.target);
+  }, true);
+
+  listen(window, 'focusout', (e) => {
+    if (isChatInput(e.target)) { cycle = null; hideHint(); }
+  }, true);
+
+  const bodyObs = new MutationObserver(scheduleSync); // throttled, no polling
+  bodyObs.observe(document.body, { childList: true, subtree: true });
+  scheduleSync();
+
+  function destroy() {
+    cleanups.splice(0).forEach((fn) => fn());
+    bodyObs.disconnect();
+    if (rootObs) rootObs.disconnect();
+    clearTimeout(syncTimer);
+    clearTimeout(flashTimer);
+    hint.remove();
+    style.remove();
+    names = [];
+    cycle = null;
+    delete window[GLOBAL_KEY];
+  }
+  listen(window, 'pagehide', destroy);
+
+  window[GLOBAL_KEY] = {
+    version: '1.0.0',
+    destroy,
+    dump: () => ({
+      players: names.slice(),
+      self: selfName,
+      scoreboardInDom: !!findBoardRoot()
+    })
+  };
+})();
