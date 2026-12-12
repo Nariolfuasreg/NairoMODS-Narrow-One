@@ -1,0 +1,113 @@
+// ==UserScript==
+// @name         Narrow One - (NairoMODS) - Make It Weird
+// @namespace    http://tampermonkey.net
+// @version      1.3
+// @description  Mess with brightness, contrast, saturation and vignette to make Narrow One look weird. F8 = toggle, F9 = config.
+// @author       Nairolfuasreg_YT|ES (NairoMODS)
+// @match        http://narrow.one*
+// @match        https://narrow.one*
+// @icon         https://yt3.ggpht.com/-5cQFMNb2W0K0-hjJxR7R6M1LZi4pL0MdkgOHFVllq840p0sgbga3tpAv9b5Pm4wBsJFqqfo1g=s600-c-k-c0x00ffffff-no-rj-rp-mo
+// @grant        none
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const KEY = 'nairomods_makeitweird';
+    const fields = [
+        ['bright', 'Brightness', 0, 1000, 1],
+        ['contrast', 'Contrast', 0, 1000, 1],
+        ['sat', 'Saturation', 0, 1000, 1],
+        ['vig', 'Vignette', 0, 500, 1]
+    ];
+
+    const cfg = { on: true, bright: 103, contrast: 112, sat: 128, vig: 38 };
+    try { Object.assign(cfg, JSON.parse(localStorage.getItem(KEY))); } catch (e) { }
+
+    const style = document.createElement('style');
+    (document.head || document.documentElement).appendChild(style);
+
+    const vignette = document.createElement('div');
+    vignette.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:1;';
+
+    const panel = document.createElement('div');
+    panel.id = 'nm-panel';
+    panel.style.cssText =
+        'position:fixed;top:60px;right:20px;width:210px;padding:10px 12px;z-index:99999;display:none;' +
+        'background:rgba(18,18,22,.94);color:#ddd;font:12px Arial,sans-serif;' +
+        'border:1px solid #444;border-radius:8px;user-select:none';
+
+    let html = '<div style="font-weight:bold;margin-bottom:8px">NairoMODS · Make It Weird</div>';
+    for (const [k, label, min, max, step] of fields) {
+        html += '<label style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">' +
+            '<span>' + label + '</span>' +
+            '<input type="number" data-k="' + k + '" min="' + min + '" max="' + max + '" step="' + step + '" ' +
+            'style="width:70px;background:#222;color:#fff;border:1px solid #555;border-radius:4px;padding:2px 4px">' +
+            '</label>';
+    }
+    html += '<div style="margin-top:8px;color:#888">F8 toggle · F9 close</div>';
+    panel.innerHTML = html;
+
+    const spin = document.createElement('style');
+    spin.textContent = '#nm-panel input[type=number]::-webkit-inner-spin-button{opacity:1;height:18px}';
+
+    function apply() {
+        if (cfg.on) {
+            style.textContent =
+                'canvas{filter:brightness(' + cfg.bright / 100 + ') contrast(' + cfg.contrast / 100 +
+                ') saturate(' + cfg.sat / 100 + ')}';
+            const v = cfg.vig / 100;
+            const alpha = Math.min(1, v).toFixed(2);
+            const start = Math.max(0, 60 - Math.max(0, v - 1) * 15);
+            vignette.style.background =
+                'radial-gradient(ellipse at center,rgba(0,0,0,0) ' + start + '%,rgba(0,0,0,' + alpha + ') 100%)';
+            vignette.style.display = v > 0 ? 'block' : 'none';
+        } else {
+            style.textContent = '';
+            vignette.style.display = 'none';
+        }
+        try { localStorage.setItem(KEY, JSON.stringify(cfg)); } catch (e) { }
+    }
+
+    function init() {
+        document.head.appendChild(spin);
+        document.body.appendChild(vignette);
+        document.body.appendChild(panel);
+
+        panel.querySelectorAll('input').forEach(inp => {
+            inp.value = cfg[inp.dataset.k];
+            inp.addEventListener('input', () => {
+                const v = parseFloat(inp.value);
+                if (isNaN(v)) return;
+                const f = fields.find(x => x[0] === inp.dataset.k);
+                cfg[inp.dataset.k] = Math.min(f[3], Math.max(f[2], v));
+                apply();
+            });
+        });
+
+        // keep keystrokes inside the menu from reaching the game
+        ['keydown', 'keyup', 'keypress'].forEach(t =>
+            panel.addEventListener(t, e => {
+                if (e.key !== 'F9' && e.key !== 'F8') e.stopPropagation();
+            })
+        );
+
+        window.addEventListener('keydown', e => {
+            if (e.key === 'F8') {
+                e.preventDefault();
+                cfg.on = !cfg.on;
+                apply();
+            } else if (e.key === 'F9') {
+                e.preventDefault();
+                const open = panel.style.display === 'block';
+                panel.style.display = open ? 'none' : 'block';
+                if (!open && document.pointerLockElement) document.exitPointerLock();
+            }
+        }, true);
+
+        apply();
+    }
+
+    if (document.body) init();
+    else window.addEventListener('DOMContentLoaded', init);
+})();
