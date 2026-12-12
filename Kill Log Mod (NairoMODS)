@@ -1,0 +1,1039 @@
+
+// ==UserScript==
+// @name         Narrow.one Kill Feed (NairoMODS)
+// @namespace    local
+// @version      3.2.0
+// @author       Nairolfuasreg_YT | ES (NairoMODS)
+// @description  Kill Feed Mod/ In-script editable
+// @match        https://narrow.one/*
+// @match        http://narrow.one/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  const BOOT = Symbol.for('nairoKillFeedBoot');
+  if (window[BOOT]) return;
+  window[BOOT] = true;
+
+  // Change these values here to customize the Kill Feed.
+  const cfg = {
+    enabled: true, // on/off
+    emojis: true, // show bow/melee/skull emoji in kill log
+    duration: 3, // duration is seconds
+    max: 3, // max length of kill entries
+    size: 12, // size of kill log entries
+    onlyMine: false, //only shows your kills/deaths
+    offset: 0,// Vertical offset in pixels
+    theme: 'classic', // themes
+    font: 'rounded', // game, impact, arialblack, trebuchet, verdana, rounded, mono
+    bg: 'fade' // fade, none, dark, gray, glass
+  };
+
+  let mainRef = null;
+  const prevBind = Function.prototype.bind;
+
+  Function.prototype.bind = function (thisArg, ...args) {
+    try {
+      if (!mainRef && thisArg && thisArg.gameManager &&
+          thisArg.network && thisArg.cam && thisArg.mainMenu) {
+        mainRef = thisArg;
+      }
+    } catch (e) {}
+
+    return prevBind.call(this, thisArg, ...args);
+  };
+
+  const currentGame = () => {
+    try {
+      return mainRef.gameManager.getOnlineGame() || null;
+    } catch (e) {
+      return null;
+    }
+  };
+
+  const nameOf = id => {
+    try {
+      const p = currentGame().players.get(id);
+      if (p && p.playerName) return String(p.playerName);
+    } catch (e) {}
+
+    return 'Player ' + id;
+  };
+
+
+  const OP_START = 0;
+  const OP_PLAYER = 3;
+  const OP_POSITIONS = 4;
+  const OP_HIT = 12;
+  const OP_SCORE = 17;
+
+  const HIT_WINDOW_MS = 250;
+  const WINDOW_MS = 400;
+
+  const hits = [];
+  const scores = new Map();
+
+  let pendK = [];
+  let pendD = [];
+  let sweepTimer = 0;
+
+  let weaponResolver = null;
+  let capturing = false;
+
+  const ring = [];
+  const captures = [];
+
+  function shallow(o) {
+    const out = {};
+    if (!o || typeof o !== 'object') return out;
+
+    try {
+      for (const k of Object.keys(o).slice(0, 80)) {
+        const v = o[k];
+
+        out[k] = (
+          v === null ||
+          typeof v !== 'object' && typeof v !== 'function'
+        ) ? v : '[' + (
+          (v && v.constructor && v.constructor.name) || typeof v
+        ) + ']';
+      }
+    } catch (e) {}
+
+    return out;
+  }
+
+  function emitKill(killerId, victimId) {
+    const game = currentGame();
+    if (!game) return;
+
+    let weapon = null;
+
+    if (weaponResolver) {
+      try {
+        weapon = weaponResolver(killerId, victimId, {
+          ring,
+          game,
+          main: mainRef
+        });
+      } catch (e) {}
+    } else {
+      weapon = guessWeapon(victimId);
+    }
+
+    let mine = null;
+
+    try {
+      const kp = game.players.get(killerId);
+      const vp = game.players.get(victimId);
+
+      mine = {
+        k: !!(kp && kp.hasOwnership),
+        v: !!(vp && vp.hasOwnership)
+      };
+    } catch (e) {}
+
+    const kn = nameOf(killerId);
+    const vn = nameOf(victimId);
+
+    pushKill(kn, vn, weapon, false, mine, {
+      k: playerInfo(game, killerId, kn),
+      v: playerInfo(game, victimId, vn)
+    });
+
+    if (capturing) {
+      const now = performance.now();
+
+      const snap = {
+        killerId,
+        victimId,
+        killer: nameOf(killerId),
+        victim: nameOf(victimId),
+        killerProps: shallow(game.players.get(killerId)),
+        victimProps: shallow(game.players.get(victimId)),
+        packetsBefore: ring.map(r => ({
+          msBefore: Math.round(now - r.t),
+          op: r.op,
+          len: r.len,
+          hex: r.hex
+        }))
+      };
+
+      captures.push(snap);
+      console.log('[NKF] kill captured', snap);
+    }
+  }
+
+
+  function teamOf(p) {
+    if (!p) return null;
+
+    for (const k of ['team', 'teamId', 'teamIndex', 'teamNumber', 'teamColor']) {
+      const v = p[k];
+      if (v !== undefined && v !== null && typeof v !== 'object') return v;
+    }
+
+    return null;
+  }
+
+  function playerInfo(game, id, name) {
+    let p = null;
+    try { p = game.players.get(id); } catch (e) {}
+
+    const team = teamOf(p);
+
+    let myTeam = null;
+    try {
+      for (const [, q] of game.players) {
+        if (q && q.hasOwnership) { myTeam = teamOf(q); break; }
+      }
+    } catch (e) {}
+
+    // Eigenes Team = blau, Gegner = rot (wenn Teams erkannt werden)
+    let col = null;
+    if (team !== null && myTeam !== null) {
+      col = team === myTeam ? '#3fa7ff' : '#ff4d4d';
+    }
+
+    return { team, col };
+  }
+
+  function guessWeapon(victimId) {
+    const now = performance.now();
+
+    return hits.some(h =>
+      h.victim === victimId &&
+      now - h.t <= HIT_WINDOW_MS
+    ) ? 'bow' : 'melee';
+  }
+
+  function emitDeath(victimId) {
+    const game = currentGame();
+    if (!game) return;
+
+    let mine = null;
+
+    try {
+      const vp = game.players.get(victimId);
+      mine = { k: false, v: !!(vp && vp.hasOwnership) };
+    } catch (e) {}
+
+    const vn = nameOf(victimId);
+
+    pushKill(null, vn, 'died', false, mine, {
+      v: playerInfo(game, victimId, vn)
+    });
+  }
+
+  function matchPending() {
+    for (let i = 0; i < pendK.length; i++) {
+      const k = pendK[i];
+
+      const j = pendD.findIndex(d =>
+        d.id !== k.id &&
+        Math.abs(d.t - k.t) <= WINDOW_MS
+      );
+
+      if (j >= 0) {
+        const d = pendD.splice(j, 1)[0];
+        pendK.splice(i--, 1);
+        emitKill(k.id, d.id);
+      }
+    }
+  }
+
+  function sweep() {
+    sweepTimer = 0;
+
+    const cut = performance.now() - WINDOW_MS - 50;
+
+    const lonely = pendD.filter(e => e.t <= cut);
+
+    pendK = pendK.filter(e => e.t > cut);
+    pendD = pendD.filter(e => e.t > cut);
+
+    lonely.forEach(e => emitDeath(e.id));
+
+    if (pendK.length || pendD.length) {
+      sweepTimer = setTimeout(sweep, WINDOW_MS + 60);
+    }
+  }
+
+  function resetState() {
+    scores.clear();
+    pendK = [];
+    pendD = [];
+    ring.length = 0;
+    hits.length = 0;
+
+    clearFeed();
+  }
+
+  function onPacket(buf) {
+    if (buf.byteLength < 4) return;
+
+    const dv = new DataView(buf);
+    const op = dv.getUint32(0, true);
+
+    if (capturing && op !== OP_POSITIONS) {
+      const n = Math.min(buf.byteLength, 40);
+
+      ring.push({
+        t: performance.now(),
+        op,
+        len: buf.byteLength,
+        hex: Array.from(
+          new Uint8Array(buf, 0, n),
+          b => b.toString(16).padStart(2, '0')
+        ).join(' ')
+      });
+
+      const cut = performance.now() - 3000;
+
+      while (ring.length &&
+        (ring[0].t < cut || ring.length > 400)) {
+        ring.shift();
+      }
+    }
+
+    if (op === OP_HIT && buf.byteLength >= 20) {
+      hits.push({
+        victim: dv.getUint32(4, true),
+        t: performance.now()
+      });
+
+      if (hits.length > 20) hits.shift();
+    }
+
+    if (op === OP_START) {
+      resetState();
+      return;
+    }
+
+    if (op === OP_PLAYER && buf.byteLength >= 8) {
+      scores.delete(dv.getUint32(4, true));
+      return;
+    }
+
+    if (op !== OP_SCORE || buf.byteLength < 24) return;
+
+    const id = dv.getUint32(4, true);
+    const k = dv.getUint32(12, true);
+    const d = dv.getUint32(16, true);
+
+    const prev = scores.get(id);
+    scores.set(id, { k, d });
+
+    if (!prev) return;
+
+    const now = performance.now();
+
+    for (let i = 0; i < Math.min(k - prev.k, 5); i++) {
+      pendK.push({ id, t: now });
+    }
+
+    for (let i = 0; i < Math.min(d - prev.d, 5); i++) {
+      pendD.push({ id, t: now });
+    }
+
+    if (pendK.length || pendD.length) {
+      matchPending();
+
+      if (!sweepTimer) {
+        sweepTimer = setTimeout(sweep, WINDOW_MS + 60);
+      }
+    }
+  }
+
+  function onSocketMessage(ev) {
+    if (!cfg.enabled && !capturing) return;
+
+    const raw = ev.data;
+
+    if (raw instanceof ArrayBuffer) {
+      try {
+        onPacket(raw);
+      } catch (e) {}
+    }
+  }
+
+  const NativeWS = window.WebSocket;
+
+  if (NativeWS) {
+    window.WebSocket = new Proxy(NativeWS, {
+      construct(target, args) {
+        const ws = Reflect.construct(target, args);
+
+        try {
+          ws.addEventListener('message', onSocketMessage);
+          ws.addEventListener('close', resetState);
+        } catch (e) {}
+
+        return ws;
+      }
+    });
+  }
+
+
+  const THEMES = {
+    classic: {
+      label: 'Classic',
+      accent: '#ff8a1f',
+      bg1: 'rgba(20,14,40,.65)',
+      bg2: 'rgba(20,14,40,.25)',
+      verb: '#ffd83a',
+      kill: '#ffd83a',
+      killBg: 'rgba(90,70,10,.7)',
+      death: '#ff4d4d',
+      deathBg: 'rgba(90,15,15,.7)',
+      glow: 'rgba(255,138,31,.45)',
+      glow2: 'rgba(63,167,255,.15)',
+      soft: 'rgba(255,138,31,.12)',
+      soft2: 'rgba(255,138,31,.3)',
+      names: ['#ff8a1f', '#3fa7ff', '#b45cff', '#ff4d4d', '#ffd83a']
+    },
+
+    ocean: {
+      label: 'Ocean',
+      accent: '#3fa7ff',
+      bg1: 'rgba(8,24,48,.7)',
+      bg2: 'rgba(8,24,48,.28)',
+      verb: '#8fe3ff',
+      kill: '#5fe0c0',
+      killBg: 'rgba(10,70,60,.7)',
+      death: '#ff6b7a',
+      deathBg: 'rgba(80,15,30,.7)',
+      glow: 'rgba(63,167,255,.5)',
+      glow2: 'rgba(95,224,192,.15)',
+      soft: 'rgba(63,167,255,.14)',
+      soft2: 'rgba(63,167,255,.32)',
+      names: ['#3fa7ff', '#5fe0c0', '#8fb8ff', '#c0a0ff', '#7fe3ff']
+    },
+
+    crimson: {
+      label: 'Crimson',
+      accent: '#ff4d4d',
+      bg1: 'rgba(40,8,12,.7)',
+      bg2: 'rgba(40,8,12,.28)',
+      verb: '#ffb36b',
+      kill: '#ffd83a',
+      killBg: 'rgba(100,70,10,.7)',
+      death: '#ff9aa0',
+      deathBg: 'rgba(110,10,10,.75)',
+      glow: 'rgba(255,77,77,.5)',
+      glow2: 'rgba(255,138,31,.15)',
+      soft: 'rgba(255,77,77,.14)',
+      soft2: 'rgba(255,77,77,.32)',
+      names: ['#ff4d4d', '#ff8a1f', '#ffd83a', '#ff7ab6', '#ffb36b']
+    },
+
+    forest: {
+      label: 'Forest',
+      accent: '#5fd35f',
+      bg1: 'rgba(8,32,16,.7)',
+      bg2: 'rgba(8,32,16,.28)',
+      verb: '#d8f56a',
+      kill: '#d8f56a',
+      killBg: 'rgba(60,80,10,.7)',
+      death: '#ff6b4d',
+      deathBg: 'rgba(90,25,10,.7)',
+      glow: 'rgba(95,211,95,.45)',
+      glow2: 'rgba(216,245,106,.12)',
+      soft: 'rgba(95,211,95,.14)',
+      soft2: 'rgba(95,211,95,.32)',
+      names: ['#5fd35f', '#d8f56a', '#4fd0c0', '#ffd83a', '#9be37a']
+    },
+
+    violet: {
+      label: 'Violet',
+      accent: '#b45cff',
+      bg1: 'rgba(30,10,50,.7)',
+      bg2: 'rgba(30,10,50,.28)',
+      verb: '#ff9ee8',
+      kill: '#ffd83a',
+      killBg: 'rgba(90,70,10,.7)',
+      death: '#ff4d6d',
+      deathBg: 'rgba(100,15,40,.7)',
+      glow: 'rgba(180,92,255,.5)',
+      glow2: 'rgba(255,122,217,.15)',
+      soft: 'rgba(180,92,255,.14)',
+      soft2: 'rgba(180,92,255,.32)',
+      names: ['#b45cff', '#ff7ad9', '#7aa8ff', '#ffd83a', '#e0a0ff']
+    },
+
+    mono: {
+      label: 'Mono',
+      accent: '#e8e8e8',
+      bg1: 'rgba(10,10,10,.72)',
+      bg2: 'rgba(10,10,10,.3)',
+      verb: '#bdbdbd',
+      kill: '#ffffff',
+      killBg: 'rgba(80,80,80,.75)',
+      death: '#ff6b6b',
+      deathBg: 'rgba(80,20,20,.7)',
+      glow: 'rgba(255,255,255,.3)',
+      glow2: 'rgba(255,255,255,.08)',
+      soft: 'rgba(255,255,255,.1)',
+      soft2: 'rgba(255,255,255,.25)',
+      names: ['#ffffff', '#cfcfcf', '#a8a8a8', '#e6e6e6', '#8f8f8f']
+    }
+  };
+
+  const theme = () => THEMES[cfg.theme] || THEMES.classic;
+
+  const colorFor = name => {
+    const pal = theme().names;
+    let h = 0;
+
+    for (let i = 0; i < name.length; i++) {
+      h = (h * 31 + name.charCodeAt(i)) >>> 0;
+    }
+
+    return pal[h % pal.length];
+  };
+
+  // Teamfarbe: 0/'red' = rot, 1/'blue' = blau, '#hex' direkt, sonst null
+  const teamColor = t =>
+    (t === 0 || t === 'red') ? '#ff4d4d' :
+    (t === 1 || t === 'blue') ? '#3fa7ff' :
+    (typeof t === 'string' && /^#[0-9a-f]{3,8}$/i.test(t)) ? t : null;
+
+  const SVG = (inner) =>
+    '<svg viewBox="0 0 24 24" width="1em" height="1em" fill="none" ' +
+    'stroke="currentColor" stroke-width="2.6" stroke-linecap="round" ' +
+    'stroke-linejoin="round">' + inner + '</svg>';
+
+  const ICONS = {
+    bow: SVG('<path d="M8 3C19 6 19 18 8 21"/><path d="M8 3V21"/><path d="M3 12H21"/><path d="M17 8l4 4-4 4"/>'),
+    melee: SVG('<path d="M4 4L16 16"/><path d="M13 19L19 13"/><path d="M16 16L20 20"/><path d="M20 4L8 16"/><path d="M5 13L11 19"/><path d="M8 16L4 20"/>'),
+    skull: SVG('<circle cx="12" cy="11" r="8"/><path d="M8.5 11h.01M15.5 11h.01M9 21v-3M15 21v-3"/>')
+  };
+
+
+  const CHK = 'repeating-conic-gradient(#777 0 25%,#444 0 50%) 0 0/8px 8px';
+
+  const BGS = {
+    fade:  ['Fade', 'linear-gradient(270deg,rgba(0,0,0,.85),rgba(0,0,0,0)),' + CHK],
+    none:  ['Transparent', CHK],
+    dark:  ['Dark 50%', 'linear-gradient(rgba(0,0,0,.55),rgba(0,0,0,.55)),' + CHK],
+    gray:  ['Gray 50%', 'linear-gradient(rgba(128,128,128,.6),rgba(128,128,128,.6)),' + CHK],
+    glass: ['Glass', 'linear-gradient(rgba(255,255,255,.4),rgba(255,255,255,.4)),' + CHK]
+  };
+
+
+  const FONTS = {
+    game: ['Game font', null],
+    impact: ['Impact', "Impact, Haettenschweiler, 'Arial Narrow Bold', sans-serif"],
+    arialblack: ['Arial Black', "'Arial Black', 'Arial Bold', sans-serif"],
+    trebuchet: ['Trebuchet Bold', "'Trebuchet MS', 'Segoe UI', sans-serif"],
+    verdana: ['Verdana Bold', 'Verdana, Geneva, sans-serif'],
+    rounded: ['Rounded', "'Arial Rounded MT Bold', Nunito, 'Segoe UI', sans-serif"],
+    mono: ['Mono', "'Courier New', monospace"]
+  };
+
+  let gameFont = '';
+  let gameSpacing = '';
+
+  const CSS = `
+  #nkf-feed {
+    position: fixed;
+    z-index: 9998;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    pointer-events: none;
+  }
+
+  .nkf-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 0;
+    font-size: var(--nkf-size,16px) !important;
+    line-height: 1.2;
+    color: #fff;
+    font-family: 'Arial Black', Impact, sans-serif;
+    background: none;
+    border: 0;
+    animation: nkf-in .28s cubic-bezier(.2,.9,.3,1.2) backwards;
+  }
+
+  .nkf-bg-dark .nkf-item,
+  .nkf-bg-gray .nkf-item,
+  .nkf-bg-fade .nkf-item,
+  .nkf-bg-glass .nkf-item {
+    padding: 3px 10px;
+    border-radius: 8px;
+  }
+
+  .nkf-bg-dark .nkf-item  { background: rgba(0,0,0,.5); }
+  .nkf-bg-gray .nkf-item  { background: rgba(128,128,128,.5); }
+  .nkf-bg-fade .nkf-item  {
+    background: linear-gradient(270deg, rgba(0,0,0,.65), rgba(0,0,0,0));
+    border-radius: 8px 0 0 8px;
+  }
+  .nkf-bg-glass .nkf-item {
+    background: rgba(255,255,255,.14);
+    border: 1px solid rgba(255,255,255,.22);
+    backdrop-filter: blur(6px);
+  }
+
+  .nkf-name {
+    color: #fff !important;
+    font-weight: 700;
+    letter-spacing: .5px;
+    text-transform: uppercase;
+    white-space: nowrap;
+    -webkit-text-stroke: calc(var(--nkf-size,16px) * .18) var(--nkf-team, #3fa7ff);
+    paint-order: stroke fill;
+  }
+
+  .nkf-item.nkf-out {
+    animation: nkf-out .6s ease-in forwards;
+  }
+
+  .nkf-icon {
+    display: flex;
+    align-items: center;
+    font-size: calc(var(--nkf-size,16px) * 1.45) !important;
+    color: #fff;
+    opacity: 1;
+    filter: drop-shadow(0 0 1px #000) drop-shadow(0 1px 2px rgba(0,0,0,.9));
+  }
+
+  .nkf-verb { display: none !important; }
+
+  .nkf-died {
+    font-size: calc(var(--nkf-size,16px) * .75) !important;
+    text-transform: uppercase;
+    color: #cfcfcf;
+    opacity: .9;
+  }
+
+  .nkf-av {
+    width: calc(var(--nkf-size,16px) * 1.5);
+    height: calc(var(--nkf-size,16px) * 1.5);
+    border-radius: 50%;
+    flex: none;
+    background: #2a2f45 center/cover no-repeat;
+    border: 2px solid var(--nkf-team, #3fa7ff);
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: calc(var(--nkf-size,16px) * .8);
+    color: #fff;
+  }
+
+  @keyframes nkf-out {
+    from { opacity: 1; transform: none; }
+    to { opacity: 0; transform: translateX(24px); }
+  }
+
+  @keyframes nkf-in {
+    from { opacity: 0; transform: translateX(30px) scale(.9); }
+    to { opacity: 1; transform: none; }
+  }
+
+  `;
+
+  let feed;
+  const recent = new Map();
+
+  function build() {
+    if (feed) return;
+
+    const style = document.createElement('style');
+    style.textContent = CSS;
+    (document.head || document.documentElement).appendChild(style);
+
+    feed = document.createElement('div');
+    feed.id = 'nkf-feed';
+
+    const mount = () => {
+      if (!feed.isConnected && document.body) {
+        document.body.appendChild(feed);
+        applyFx();
+        applyTheme();
+        syncFont();
+        place(true);
+      }
+    };
+
+    mount();
+    if (!document.body) {
+      document.addEventListener('DOMContentLoaded', mount, { once: true });
+    }
+
+    window.addEventListener('resize', () => place(true));
+
+    let tick = 0;
+    setInterval(() => {
+      place();
+      if (tick++ < 10) syncFont();
+    }, 1000);
+  }
+
+
+  function applyTheme() {
+    const t = theme();
+    const st = document.documentElement.style;
+    const vars = {
+      accent: t.accent, bg1: t.bg1, bg2: t.bg2, verb: t.verb,
+      kill: t.kill, killbg: t.killBg, death: t.death,
+      deathbg: t.deathBg, glow: t.glow, glow2: t.glow2,
+      soft: t.soft, soft2: t.soft2
+    };
+    for (const k in vars) st.setProperty('--nkf-' + k, vars[k]);
+  }
+
+
+  function applyFx() {
+    if (!feed) return;
+
+    feed.style.setProperty('--nkf-size', cfg.size + 'px');
+    applyBg();
+  }
+
+  function applyBg() {
+    if (!feed) return;
+    const id = BGS[cfg.bg] ? cfg.bg : 'none';
+    for (const k in BGS) {
+      feed.classList.toggle('nkf-bg-' + k, k === id);
+    }
+  }
+
+
+  function syncFont() {
+    try {
+      const src = document.querySelector(
+        '.corner-stat, .main-menu-button-text, .whiteBigText'
+      );
+
+      if (!src) return;
+
+      const cs = getComputedStyle(src);
+
+      if (cs.fontFamily) {
+        gameFont = cs.fontFamily;
+        gameSpacing = cs.letterSpacing;
+
+      }
+    } catch (e) {}
+  }
+
+  const HUD_TEXT = /game\s*mode/i;
+
+  let titleEl = null;
+  let hudPos = null;
+  let lastMeasure = 0;
+
+  function findTitle() {
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    const walker = document.createTreeWalker(
+      document.body,
+      NodeFilter.SHOW_TEXT
+    );
+
+    let n;
+
+    while ((n = walker.nextNode())) {
+      if (!HUD_TEXT.test(n.nodeValue)) continue;
+
+      const el = n.parentElement;
+
+      if (!el || feed.contains(el)) continue;
+
+      const r = el.getBoundingClientRect();
+
+      if (
+        r.width > 0 &&
+        r.height > 0 &&
+        r.top < vh * 0.4 &&
+        r.right > vw * 0.6
+      ) {
+        return el;
+      }
+    }
+
+    return null;
+  }
+
+  function measureHud() {
+    if (!titleEl || !titleEl.isConnected) {
+      titleEl = findTitle();
+    }
+
+    if (!titleEl) return null;
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    const t = titleEl.getBoundingClientRect();
+
+    if (!t.width || !t.height) return null;
+
+    const lo = t.left - 20;
+    const hi = t.right + 20;
+    const maxTop = t.bottom + 400;
+
+    const rects = [];
+
+    for (const el of document.body.querySelectorAll('*')) {
+      if (
+        feed.contains(el) ||
+        el.tagName === 'CANVAS'
+      ) continue;
+
+      const r = el.getBoundingClientRect();
+
+      if (r.width < 2 || r.height < 2) continue;
+      if (r.width > vw * 0.4 || r.height > vh * 0.4) continue;
+      if (r.right < lo || r.left > hi) continue;
+      if (r.top < t.top - 2 || r.top > maxTop) continue;
+
+      rects.push(r);
+    }
+
+    rects.sort((a, b) => a.top - b.top);
+
+    let bottom = t.bottom;
+
+    for (const r of rects) {
+      if (r.top <= bottom + 24) {
+        bottom = Math.max(bottom, r.bottom);
+      }
+    }
+
+    return {
+      bottom,
+      right: t.right
+    };
+  }
+
+  function place(force) {
+    if (!feed) return;
+
+    let top = 150 + cfg.offset;
+    let right = 12;
+
+    if (currentGame()) {
+      const now = performance.now();
+
+      if (
+        force ||
+        ((!hudPos || feed.children.length) && now - lastMeasure > 900)
+      ) {
+        lastMeasure = now;
+
+        try {
+          hudPos = measureHud();
+        } catch (e) {
+          hudPos = null;
+        }
+      }
+
+      if (hudPos) {
+        top = hudPos.bottom + 6 + cfg.offset;
+        right = Math.max(0, window.innerWidth - hudPos.right);
+      }
+    }
+
+    feed.style.top = top + 'px';
+    feed.style.right = right + 'px';
+    feed.style.left = 'auto';
+  }
+
+
+  function removeItem(el) {
+    if (!el || el.dataset.gone) return;
+
+    el.dataset.gone = '1';
+    el.classList.add('nkf-out');
+
+    setTimeout(() => el.remove(), 650);
+  }
+
+  function trim() {
+    if (!feed) return;
+
+    const live = Array.from(feed.children)
+      .filter(c => !c.dataset.gone);
+
+    while (live.length > cfg.max) {
+      removeItem(live.pop());
+    }
+  }
+
+  function clearFeed() {
+    if (feed) {
+      Array.from(feed.children).forEach(c => c.remove());
+    }
+
+    recent.clear();
+  }
+
+
+  function pushKill(killer, victim, weapon, force, mine, info) {
+    if (!cfg.enabled || !feed) return;
+    const solo = killer === null;
+
+    if (!victim || (!killer && !solo)) return;
+
+    const isMine = !!(mine && (mine.k || mine.v));
+
+    if (cfg.onlyMine && !isMine && !force) return;
+
+    const now = performance.now();
+    const key = (killer || '-') + '|' + victim;
+
+    if (
+      !force &&
+      recent.has(key) &&
+      now - recent.get(key) < 1500
+    ) return;
+
+    recent.set(key, now);
+
+    if (recent.size > 50) {
+      for (const [k, t] of recent) {
+        if (now - t > 5000) recent.delete(k);
+      }
+    }
+
+    const mk = (cls, txt, color) => {
+      const s = document.createElement('span');
+
+      s.className = cls;
+      s.textContent = txt;
+
+      if (color) s.style.color = color;
+
+      return s;
+    };
+
+    const side = (name, pi) => {
+      const col = (pi && pi.col) || teamColor(pi && pi.team) || colorFor(name);
+
+      const n = mk('nkf-name', name);
+      n.style.setProperty('--nkf-team', col);
+
+      return { n };
+    };
+
+    const K = solo ? null : side(killer, info && info.k);
+    const V = side(victim, info && info.v);
+
+    const item = document.createElement('div');
+
+    item.className = 'nkf-item' + (cfg.font === 'game' ? ' whiteBigText blueNight' : '');
+
+    const fdef = FONTS[cfg.font] || FONTS.rounded;
+
+    if (fdef[1]) {
+      item.style.setProperty('font-family', fdef[1], 'important');
+    } else {
+      if (!gameFont) syncFont();
+
+      if (gameFont) {
+        item.style.fontFamily = gameFont;
+
+        if (gameSpacing) {
+          item.style.letterSpacing = gameSpacing;
+        }
+      }
+    }
+
+    if (K) item.append(K.n);
+
+    if (solo) {
+      item.append(V.n);
+
+      if (cfg.emojis) {
+        const ic = mk('nkf-icon', '');
+        ic.innerHTML = ICONS.skull;
+        item.appendChild(ic);
+      }
+
+      item.appendChild(mk('nkf-died', 'died'));
+    } else {
+      if (cfg.emojis) {
+        const ic = mk('nkf-icon', '');
+        ic.innerHTML = ICONS[weapon] || ICONS.skull;
+        item.appendChild(ic);
+      }
+
+      item.append(V.n);
+    }
+
+    feed.insertBefore(item, feed.firstChild);
+
+    place(true);
+    trim();
+
+    setTimeout(() => {
+      removeItem(item);
+    }, cfg.duration * 1000);
+  }
+
+  window.NarrowKillFeed = {
+    push: (k, v, w) => pushKill(String(k), String(v), w),
+
+    setWeaponResolver: fn => {
+      weaponResolver = typeof fn === 'function' ? fn : null;
+    },
+
+    captures,
+
+    capture: on => {
+      capturing = on !== false;
+      ring.length = 0;
+    },
+
+    copyCaptures: () => {
+      return navigator.clipboard.writeText(
+        JSON.stringify(captures, null, 1)
+      );
+    },
+
+    dump: () => {
+      const g = currentGame();
+      if (!g) return 'kein Spiel aktiv';
+      const out = [];
+      for (const [id, p] of g.players) out.push({ id, props: shallow(p) });
+      const txt = JSON.stringify(out, null, 1);
+      try { navigator.clipboard.writeText(txt); } catch (e) {}
+      console.log(txt);
+      return out;
+    },
+
+    clear: clearFeed,
+    settings: cfg
+  };
+
+
+  const boot = () => {
+    try {
+      build();
+    } catch (e) {
+      console.warn('[NKF] UI init failed', e);
+    }
+  };
+
+  if (document.body) {
+    boot();
+  } else {
+    document.addEventListener('DOMContentLoaded', boot, {
+      once: true
+    });
+  }
+
+  console.log('[NKF] loaded (version 3.2.0).');
+
+})();
