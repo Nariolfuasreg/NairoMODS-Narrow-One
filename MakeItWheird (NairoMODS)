@@ -2,7 +2,7 @@
 // @name         Narrow One - (NairoMODS) - Make It Weird
 // @namespace    http://tampermonkey.net
 // @version      1.3
-// @description  Mess with brightness, contrast, saturation and vignette to make Narrow One look weird. F8 = toggle, F9 = config.
+// @description  Mess with brightness, contrast, saturation and vignette to make Narrow One look weird. F8 = toggle, F9 = config
 // @author       Nairolfuasreg_YT|ES (NairoMODS)
 // @match        http://narrow.one*
 // @match        https://narrow.one*
