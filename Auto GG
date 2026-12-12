@@ -1,0 +1,184 @@
+
+ // ==UserScript==
+ // @name         Auto GG (NairoMODS) 
+ // @namespace    NairoMODS
+ // @version      2.0.0
+ // @description  Automatically sends GG after a Match
+ // @author       Nairolfuasreg_YT | ES NairoMODS
+ // @match        *://*.narrow.one/*
+ // @match        *://narrow-one.com/*
+ // @match        *://*.narrow-one.com/*
+ // @match        *://staging.narrow.one/*
+ // @match        *://poki.com/*/play/narrow-one*
+ // @match        *://*.poki.com/*/play/narrow-one*
+ // @run-at       document-start
+ // @grant        none
+ // ==/UserScript==
+
+(function () {
+    'use strict';
+
+
+    // SETTINGS, here you can customize the auto GG thing that is sent in the Squad
+
+
+    const MESSAGE = 'GGz well played!';
+
+
+    const registeredGames = new WeakSet();
+    const sentGames = new WeakSet();
+
+    let mainInstance = null;
+
+
+
+    function registerGame(game) {
+        if (!game || registeredGames.has(game)) return;
+
+        if (typeof game.onGameEnd !== 'function') return;
+
+        registeredGames.add(game);
+
+        console.log('[NairoMODS Auto GG] Match registered');
+
+        game.onGameEnd(() => {
+            if (sentGames.has(game)) return;
+
+            // Mark immediately to prevent duplicate sends.
+            sentGames.add(game);
+
+            try {
+                const network = mainInstance?.network;
+
+                if (!network ||
+                    typeof network.sendChatMessage !== 'function') {
+                    console.warn(
+                        '[NairoMODS Auto GG] Network unavailable'
+                    );
+                    return;
+                }
+
+                network.sendChatMessage(MESSAGE);
+
+                console.log(
+                    '[NairoMODS Auto GG] GG sent successfully!'
+                );
+
+            } catch (error) {
+                console.error(
+                    '[NairoMODS Auto GG] Send error:',
+                    error
+                );
+            }
+        });
+    }
+
+
+
+    function update() {
+        try {
+            const main = mainInstance;
+            if (!main) return;
+
+            const gameManager = main.gameManager;
+            if (!gameManager) return;
+
+            const game = gameManager.getOnlineGame?.();
+
+            if (!game) return;
+
+            registerGame(game);
+
+        } catch (error) {
+            console.warn('[NairoMODS Auto GG]', error);
+        }
+    }
+
+
+    const OriginalWebSocket = window.WebSocket;
+
+    window.WebSocket = class extends OriginalWebSocket {
+        constructor(...args) {
+            super(...args);
+
+            this.addEventListener('open', () => {
+                setTimeout(() => {
+                    if (window.gameEngineInstance) return;
+
+                    try {
+                        const payload = JSON.stringify({
+                            id: 'cap',
+                            c: 'window.gameEngineInstance = main;'
+                        });
+
+                        const bytes = new TextEncoder().encode(payload);
+
+                        const buffer = new ArrayBuffer(
+                            8 + bytes.length
+                        );
+
+                        const view32 = new Uint32Array(buffer, 0, 2);
+
+                        view32[0] = 55;
+                        view32[1] = bytes.length;
+
+                        new Uint8Array(buffer).set(bytes, 8);
+
+                        this.dispatchEvent(
+                            new MessageEvent('message', {
+                                data: buffer
+                            })
+                        );
+
+                    } catch (error) {
+                        console.warn(
+                            '[NairoMODS Auto GG] Capture error:',
+                            error
+                        );
+                    }
+                }, 500);
+            });
+        }
+    };
+
+
+    const previous = Object.getOwnPropertyDescriptor(
+        window,
+        'gameEngineInstance'
+    );
+
+    let reference = null;
+
+    Object.defineProperty(window, 'gameEngineInstance', {
+        get: () => (
+            previous && previous.get
+                ? previous.get.call(window)
+                : reference
+        ),
+
+        set: (value) => {
+            reference = value;
+            mainInstance = value;
+
+            if (previous && previous.set) {
+                previous.set.call(window, value);
+            }
+
+            console.log(
+                '[NairoMODS Auto GG] Game instance captured'
+            );
+
+            update();
+        },
+
+        configurable: true
+    });
+
+    setInterval(update, 500);
+
+    console.log(
+        '%c[NairoMODS] Auto GG v2.0.0 loaded',
+        'color:#00ff99;font-weight:bold'
+    );
+
+})();
